@@ -1,0 +1,25 @@
+# Core ML + preprocessing
+tensorflow>=2.16.0
+numpy
+opencv-python
+Pillow
+scikit-learn
+
+# App / UI
+streamlit
+
+# Hand detection
+mediapipe
+
+# Text-to-speech
+gTTS
+
+# Dataset helper (optional)
+kagglehub
+
+# Ensure protobuf is compatible with modern TensorFlow
+protobuf>=4.21.6,<5
+
+# Webcam streaming
+streamlit-webrtc
+av
