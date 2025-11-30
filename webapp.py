@@ -1,6 +1,5 @@
 import os
 
-# CRITICAL: Set these BEFORE importing anything else
 os.environ['OMP_NUM_THREADS'] = '1'
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
 os.environ['KMP_INIT_AT_FORK'] = 'FALSE'
@@ -13,7 +12,6 @@ import tempfile
 import time
 import base64
 
-# Try to import TensorFlow safely
 try:
     import tensorflow as tf
 except Exception as e:
@@ -22,31 +20,54 @@ except Exception as e:
 else:
     TF_IMPORT_ERROR = None
 
-# Configure TensorFlow threading (helps with lag on low-end devices)
 if tf is not None and hasattr(tf, "config") and hasattr(tf.config, "threading"):
     try:
         tf.config.threading.set_inter_op_parallelism_threads(1)
         tf.config.threading.set_intra_op_parallelism_threads(1)
     except Exception:
-        # If anything goes wrong, just skip tuning threads
         pass
 
-# Optional: MediaPipe for hand detection
 try:
     import mediapipe as mp
     MEDIAPIPE_AVAILABLE = True
+
+    mp_hands = mp.solutions.hands
+    hands_detector = mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=1,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
 except ImportError:
     mp = None
     MEDIAPIPE_AVAILABLE = False
+    mp_hands = None
+    hands_detector = None
 
-# Optional: Text-to-speech
+
+def extract_hand_landmarks_from_rgb(img_rgb: np.ndarray):
+    if not MEDIAPIPE_AVAILABLE or hands_detector is None:
+        return None
+
+    results = hands_detector.process(img_rgb)
+
+    if not results.multi_hand_landmarks:
+        return None
+
+    hand_landmarks = results.multi_hand_landmarks[0]
+    landmarks = []
+    for lm in hand_landmarks.landmark:
+        landmarks.extend([lm.x, lm.y, lm.z])
+
+    return np.array(landmarks, dtype="float32")
+
+
 try:
     from gtts import gTTS
     GTTS_AVAILABLE = True
 except ImportError:
     GTTS_AVAILABLE = False
 
-# Optional: streamlit-webrtc for webcam
 try:
     from streamlit_webrtc import (
         webrtc_streamer,
@@ -102,12 +123,10 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# -----------------------------
-# Model loading
-# -----------------------------
-@st.cache_resource
+# model loading
+# @st.cache_resource
 def load_model():
-    """Load the trained model and class labels."""
+    """Load the trained landmark-based model and class labels."""
     if tf is None:
         st.error(
             "TensorFlow could not be imported.\n\n"
@@ -118,20 +137,28 @@ def load_model():
         )
         return None, None
 
+    if not MEDIAPIPE_AVAILABLE:
+        st.error(
+            "This model requires MediaPipe Hands to extract landmarks.\n\n"
+            "Install it in your venv:\n\n"
+            "```bash\npip install mediapipe\n```"
+        )
+        return None, None
+
     try:
-        # Make sure training.py saves to this same filename
-        model = tf.keras.models.load_model("asl_model.h5")
+        model = tf.keras.models.load_model("asl_mediapipe_model.keras")
         class_labels = np.load("class_labels.npy", allow_pickle=True)
         return model, class_labels
     except Exception as e:
         st.error(f"Error loading model: {e}")
-        st.info("Please train the model first using training.py (run_training.sh).")
+        st.info(
+            "Make sure you've trained the MediaPipe-based model and that "
+            "`asl_mediapipe_model.keras` and `class_labels.npy` are in the same "
+            "folder as this webapp."
+        )
         return None, None
 
-
-# -----------------------------
-# Image preprocessing utilities
-# -----------------------------
+# process images
 def enhance_lighting(img_rgb: np.ndarray) -> np.ndarray:
     """
     Improve contrast / lighting using CLAHE on the luminance channel.
@@ -139,7 +166,7 @@ def enhance_lighting(img_rgb: np.ndarray) -> np.ndarray:
     """
     img_ycrcb = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2YCrCb)
     y, cr, cb = cv2.split(img_ycrcb)
-    # CLAHE for local contrast enhancement (helps poor lighting)
+    # help with bad lighting
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     y_eq = clahe.apply(y)
     img_eq = cv2.merge((y_eq, cr, cb))
@@ -149,9 +176,7 @@ def enhance_lighting(img_rgb: np.ndarray) -> np.ndarray:
 
 def detect_hand_region(img_rgb: np.ndarray, min_detection_confidence: float = 0.5):
     """
-    Use MediaPipe to detect a single hand and return a cropped region around it.
-    Returns:
-        cropped_img (np.ndarray, RGB) or None if no hand detected.
+    Use MediaPipe to detect a single hand and return a cropped region around it
     """
     if not MEDIAPIPE_AVAILABLE:
         return None
@@ -235,9 +260,7 @@ def preprocess_image(
     )
 
 
-# -----------------------------
-# Prediction & TTS
-# -----------------------------
+# Predictions & tts
 def predict_sign(
     model,
     image: Image.Image,
@@ -245,23 +268,23 @@ def predict_sign(
     use_mediapipe: bool,
     improve_lighting_flag: bool,
 ):
-    """
-    Make prediction on the uploaded image.
-    Returns (top_3_labels, top_3_probs, preprocessed_ok, hand_detected_flag)
-    """
-    processed_img = preprocess_image(
-        image,
-        use_mediapipe=use_mediapipe,
-        improve_lighting_flag=improve_lighting_flag,
-        img_size=64,
-    )
 
-    if processed_img is None:
-        # Likely: no hand detected
+    if not MEDIAPIPE_AVAILABLE or hands_detector is None:
         return None, None, False, False
 
+    img_rgb = np.array(image.convert("RGB"))
+
+    landmarks = extract_hand_landmarks_from_rgb(img_rgb)
+
+    if landmarks is None:
+        # No hand detected
+        return None, None, False, False
+
+    # Model expects shape (batch, 63)
+    input_batch = np.expand_dims(landmarks, axis=0)  # (1, 63)
+
     # Predict
-    predictions = model.predict(processed_img, verbose=0)
+    predictions = model.predict(input_batch, verbose=0)
 
     # Get top 3 predictions
     top_3_idx = np.argsort(predictions[0])[-3:][::-1]
@@ -271,11 +294,8 @@ def predict_sign(
     return top_3_labels, top_3_probs, True, True
 
 
+
 def generate_tts_audio(letter: str):
-    """
-    Generate TTS audio saying the predicted letter.
-    Returns path to a temporary mp3 file or None on failure.
-    """
     if not GTTS_AVAILABLE:
         return None
 
@@ -290,38 +310,30 @@ def generate_tts_audio(letter: str):
 
 
 def save_user_sample(image: Image.Image, predicted_label: str, base_dir: str = "user_samples"):
-    """
-    Optionally save user-uploaded images and predictions for future re-training.
-    This helps collect more diverse, real-world data.
-    """
     try:
         label_dir = os.path.join(base_dir, predicted_label)
         os.makedirs(label_dir, exist_ok=True)
         filename = os.path.join(label_dir, f"sample_{int(time.time())}.png")
         image.convert("RGB").save(filename)
     except Exception:
-        # Fail silently for now
         pass
 
 
-# -----------------------------
-# Webcam video processor
-# -----------------------------
+# processor for webcam video
 if WEBRTC_AVAILABLE:
 
     class ASLVideoProcessor(VideoProcessorBase):
         """
-        Video processor for live webcam ASL recognition.
-        Runs inference every `inference_interval` seconds and keeps
-        the latest top-3 predictions and TTS audio path.
+        Video processor for live webcam ASL recognition:
+        - keeps the latest top-3 predictions and TTS audio path.
         """
 
         def __init__(self) -> None:
             self.model = None
             self.class_labels = None
             self.use_mediapipe = True
-            self.improve_lighting_flag = True
-            self.confidence_threshold = 0.5
+            self.improve_lighting_flag = False
+            self.confidence_threshold = 0.8
             self.enable_tts = False
             self.inference_interval = 0.5  # seconds
 
@@ -365,43 +377,49 @@ if WEBRTC_AVAILABLE:
             ):
                 self.last_inference_time = now
 
-                processed = preprocess_image_array(
-                    img_rgb,
-                    use_mediapipe=self.use_mediapipe,
-                    improve_lighting_flag=self.improve_lighting_flag,
-                    img_size=64,
-                )
-
-                if processed is None:
-                    # No hand detected
+                if not MEDIAPIPE_AVAILABLE or hands_detector is None:
+                    # Can't do anything without MediaPipe landmarks
                     self.hand_detected = False
                     self.last_top3 = None
                     self.last_prediction = None
                     self.last_confidence = 0.0
                 else:
-                    self.hand_detected = True
-                    preds = self.model.predict(processed, verbose=0)
-                    top_3_idx = np.argsort(preds[0])[-3:][::-1]
-                    top_3_probs = preds[0][top_3_idx]
-                    top_3_labels = [
-                        str(self.class_labels[idx]) for idx in top_3_idx
-                    ]
-                    self.last_top3 = list(
-                        zip(top_3_labels, [float(p) for p in top_3_probs])
-                    )
-                    self.last_prediction = top_3_labels[0]
-                    self.last_confidence = float(top_3_probs[0])
+                    # Extract landmarks from the RGB frame
+                    landmarks = extract_hand_landmarks_from_rgb(img_rgb)
 
-                    # Handle TTS
-                    if (
-                        self.enable_tts
-                        and self.last_confidence >= self.confidence_threshold
-                    ):
-                        if self.last_prediction != self.last_spoken_letter:
-                            audio_path = generate_tts_audio(self.last_prediction)
-                            if audio_path is not None:
-                                self.tts_audio_path = audio_path
-                                self.last_spoken_letter = self.last_prediction
+                    if landmarks is None:
+                        # No hand detected
+                        self.hand_detected = False
+                        self.last_top3 = None
+                        self.last_prediction = None
+                        self.last_confidence = 0.0
+                    else:
+                        self.hand_detected = True
+                        input_batch = np.expand_dims(landmarks, axis=0)  # (1, 63)
+
+                        preds = self.model.predict(input_batch, verbose=0)
+                        top_3_idx = np.argsort(preds[0])[-3:][::-1]
+                        top_3_probs = preds[0][top_3_idx]
+                        top_3_labels = [
+                            str(self.class_labels[idx]) for idx in top_3_idx
+                        ]
+                        self.last_top3 = list(
+                            zip(top_3_labels, [float(p) for p in top_3_probs])
+                        )
+                        self.last_prediction = top_3_labels[0]
+                        self.last_confidence = float(top_3_probs[0])
+
+                        # Handle TTS
+                        if (
+                            self.enable_tts
+                            and self.last_confidence >= self.confidence_threshold
+                        ):
+                            if self.last_prediction != self.last_spoken_letter:
+                                audio_path = generate_tts_audio(self.last_prediction)
+                                if audio_path is not None:
+                                    self.tts_audio_path = audio_path
+                                    self.last_spoken_letter = self.last_prediction
+
 
             # Draw overlay
             overlay_text = ""
@@ -431,9 +449,7 @@ if WEBRTC_AVAILABLE:
             return av.VideoFrame.from_ndarray(img_bgr, format="bgr24")
 
 
-# -----------------------------
-# Main Streamlit app
-# -----------------------------
+# Main app
 def main():
     st.title("🤟 ASL Sign Language Recognition")
     st.write(
@@ -467,7 +483,7 @@ def main():
     # Lighting enhancement toggle
     improve_lighting_flag = st.sidebar.checkbox(
         "Improve lighting / contrast",
-        value=True,
+        value=False,
         help="Applies local contrast enhancement to help in dim or uneven lighting.",
     )
 
@@ -494,21 +510,19 @@ def main():
             "Install gTTS with `pip install gTTS` to enable text-to-speech audio output."
         )
 
-    # Collect data toggle (only relevant for upload mode)
+    # Collect data toggle -- only for upload mode
     collect_samples = st.sidebar.checkbox(
         "Allow saving my uploaded images for future model improvement",
         value=False,
         help="Saves your uploaded image and predicted label to a local `user_samples/` folder.",
     )
 
-    # Load model
+    # Loading model
     model, class_labels = load_model()
     if model is None:
         st.stop()
 
-    # -----------------------------
-    # Upload Image mode
-    # -----------------------------
+    # Uploading image
     if mode == "Upload Image":
         uploaded_file = st.file_uploader(
             "Choose an image of an ASL hand sign (A–Z)...",
@@ -572,7 +586,6 @@ def main():
                         st.progress(top_prob)
                         st.write(f"Confidence: {top_prob * 100:.1f}%")
 
-                        # Optional TTS audio (user will have to click play in upload mode)
                         if enable_tts:
                             audio_path = generate_tts_audio(top_label)
                             if audio_path is not None:
@@ -590,13 +603,10 @@ def main():
                             st.progress(float(top_3_probs[i]))
                             st.caption(f"{top_3_probs[i] * 100:.1f}%")
 
-                    # Optional: save user sample
                     if collect_samples and top_prob >= confidence_threshold:
                         save_user_sample(image, top_label)
 
-    # -----------------------------
-    # Webcam mode
-    # -----------------------------
+    # Webcam code
     elif mode == "Webcam (live)":
         if not WEBRTC_AVAILABLE:
             st.error(
@@ -621,7 +631,6 @@ def main():
             help="How often to run the model on incoming video frames.",
         )
 
-        # Start WebRTC streamer
         webrtc_ctx = webrtc_streamer(
             key="asl-webcam",
             mode=WebRtcMode.SENDRECV,
@@ -637,7 +646,6 @@ def main():
         if webrtc_ctx and webrtc_ctx.video_processor:
             vp = webrtc_ctx.video_processor
 
-            # Keep video processor config in sync with UI
             vp.set_runtime_config(
                 model=model,
                 class_labels=class_labels,
@@ -648,7 +656,6 @@ def main():
                 interval_ms=interval_ms,
             )
 
-            # Display live prediction info
             with prediction_placeholder.container():
                 st.subheader("Live Prediction")
 
@@ -672,7 +679,6 @@ def main():
                     for label, prob in vp.last_top3:
                         st.write(f"- **{label}** — {prob*100:.1f}%")
 
-            # Auto-play TTS audio for new recognized letters
             if enable_tts and vp.tts_audio_path is not None:
                 try:
                     with open(vp.tts_audio_path, "rb") as f:
